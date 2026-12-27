@@ -1,78 +1,98 @@
-import shutil, tempfile
-from pathlib import Path
-from urllib.parse import urlparse, quote
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SaveClip: video downloader</title>
+<style>
+:root{color-scheme:light;--bg:#eef2ff;--card:#fff;--ink:#141a3a;--muted:#545c80;--line:#c5cdee;--accent:#3447d4;--on:#fff;--tab:#ffd447;--bad:#b3261e}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#10142b;--card:#1a2040;--ink:#eef0ff;--muted:#aab1d6;--line:#363f70;--accent:#8c9bff;--on:#10142b;--bad:#ff9d96}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:30rem;margin:auto;padding:24px 16px}
+.logo{font-weight:800;font-size:1.1rem}
+h1{font-size:2.3rem;line-height:1.1;margin:32px 0 8px;letter-spacing:-.02em}
+p{margin:0 0 16px;color:var(--muted)}
+.box{background:var(--card);border:2px solid var(--ink);border-radius:18px;padding:14px;box-shadow:6px 6px 0 var(--tab)}
+label{display:block;font-weight:600;margin-bottom:8px}
+input,button{width:100%;font:inherit;border-radius:10px;padding:14px}
+input{background:transparent;color:var(--ink);border:1px solid var(--line)}
+button{margin-top:10px;border:0;background:var(--accent);color:var(--on);font-weight:700;cursor:pointer}
+button.alt{background:transparent;color:var(--ink);border:1px solid var(--line)}
+button:disabled{opacity:.6}
+:focus-visible{outline:3px solid var(--tab);outline-offset:2px}
+#msg{margin:12px 0 0;min-height:1.5em;color:var(--ink)}
+#msg.bad{color:var(--bad)}
+#save{display:block;text-align:center;padding:14px;border-radius:10px;background:var(--tab);color:#141a3a;font-weight:700;text-decoration:none}
+#save[hidden]{display:none}
+ol{padding-left:20px;margin:36px 0 24px}
+.small{font-size:.85rem}
+</style>
+</head>
+<body>
+<main>
+  <div class="logo">SaveClip</div>
+  <h1>Paste a link. Save the video.</h1>
+  <p>For X, Facebook, Instagram and TikTok.</p>
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
-from starlette.background import BackgroundTask
-from yt_dlp import YoutubeDL
+  <form class="box" id="form" novalidate>
+    <label for="url">Video link</label>
+    <input id="url" type="url" inputmode="url" placeholder="https://..." autocomplete="off">
+    <button type="button" class="alt" id="paste">Paste link</button>
+    <button id="go">Get video</button>
+    <div id="msg" role="status"></div>
+    <a id="save" hidden rel="noopener" target="_blank">Download video</a>
+  </form>
 
-SITES = ("x.com", "twitter.com", "facebook.com", "fb.watch", "instagram.com", "tiktok.com")
+  <ol>
+    <li>Open the video and copy its link.</li>
+    <li>Paste it here and tap Get video.</li>
+    <li>Tap Download video.</li>
+  </ol>
+  <p class="small">Only download videos you own or have permission to save.</p>
+</main>
+<script>
+const API_URL = "https://saveclip-server.onrender.com/api";
+const SITES = ["x.com","twitter.com","facebook.com","fb.watch","instagram.com","tiktok.com"];
+const $ = id => document.getElementById(id);
 
-app = FastAPI()
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+function say(text, bad){ $("msg").textContent = text; $("msg").className = bad ? "bad" : ""; }
 
+function supported(link){
+  try{
+    const u = new URL(link);
+    const h = u.hostname.toLowerCase();
+    return u.protocol === "https:" && SITES.some(s => h === s || h.endsWith("." + s));
+  }catch(e){ return false; }
+}
 
-class Link(BaseModel):
-    url: str
+$("paste").onclick = async () => {
+  try{ $("url").value = (await navigator.clipboard.readText()).trim(); say(""); }
+  catch(e){ say("Press and hold the box, then tap Paste.", true); }
+};
 
+$("url").oninput = () => { $("save").hidden = true; say(""); };
 
-def check(url):
-    u = urlparse(url)
-    host = (u.hostname or "").lower()
-    if u.scheme != "https" or not any(host == s or host.endswith("." + s) for s in SITES):
-        raise HTTPException(400, "Link not supported")
-
-
-def options(**extra):
-    return {
-        "quiet": True,
-        "noplaylist": True,
-        "playlist_items": "1",
-        # only these sites, so a redirect can't send the server elsewhere
-        "allowed_extractors": ["twitter.*", "facebook.*", "instagram.*", "tiktok.*", r"vm\.tiktok.*"],
-        "socket_timeout": 20,
-        **extra,
-    }
-
-
-@app.get("/")
-def home():
-    return {"ok": True}
-
-
-@app.post("/api")
-def info(link: Link, request: Request):
-    check(link.url)
-    try:
-        with YoutubeDL(options()) as y:
-            y.extract_info(link.url, download=False)
-    except Exception as e:
-        print(e)
-        raise HTTPException(422, f"Could not read that video: {str(e)[:300]}")
-    base = str(request.base_url).replace("http://", "https://")
-    return {"download_url": f"{base}file?url={quote(link.url, safe='')}"}
-
-
-@app.get("/file")
-def file(url: str):
-    check(url)
-    folder = tempfile.mkdtemp()
-    try:
-        opts = options(
-            format="b[ext=mp4][height<=720]/bv*[height<=720]+ba/b",
-            merge_output_format="mp4",
-            outtmpl=f"{folder}/%(id)s.%(ext)s",
-            max_filesize=100 * 1024 * 1024,
-        )
-        with YoutubeDL(opts) as y:
-            y.download([url])
-        path = next(p for p in Path(folder).iterdir() if p.suffix != ".part")
-    except Exception as e:
-        print(e)
-        shutil.rmtree(folder, ignore_errors=True)
-        raise HTTPException(422, f"Could not download that video: {str(e)[:300]}")
-    return FileResponse(path, filename=f"saveclip-{path.name}",
-                        background=BackgroundTask(shutil.rmtree, folder, ignore_errors=True))
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  const url = $("url").value.trim();
+  $("save").hidden = true;
+  if(!supported(url)) return say("Paste a video link from X, Facebook, Instagram or TikTok.", true);
+  if(!API_URL) return say("Downloads are not switched on yet.", true);
+  $("go").disabled = true;
+  say("Getting your video...");
+  try{
+    const r = await fetch(API_URL, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({url})});
+    const data = await r.json();
+    if(!r.ok || !data.download_url) throw new Error(data.detail || "Server error " + r.status);
+    $("save").href = data.download_url;
+    $("save").hidden = false;
+    say("Your video is ready.");
+  }catch(err){
+    say(err instanceof TypeError ? "Cannot reach the server. Check your internet and try again." : err.message, true);
+  }
+  $("go").disabled = false;
+};
+</script>
+</body>
+</html>
